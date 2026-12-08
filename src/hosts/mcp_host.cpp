@@ -55,6 +55,7 @@
 #include "string_helper.hpp"
 #include "fetch.hpp"
 #include "../helpers/presence_service.hpp"
+#include "../helpers/notify_service.hpp"
 #include "../registrar.hpp"
 #include "../models/notes/notes_repository.hpp"
 #include "../models/series/series_repository.hpp"
@@ -325,6 +326,36 @@ struct mcp_notify_operator_telegram_params {
             "urgent", &T::urgent
         );
     };
+};
+
+struct mcp_list_notifications_params {
+    std::string app;
+    std::string source;
+    std::string search;
+    uint64_t since_ms{0};
+    int limit{50};
+    bool unread_only{false};
+    bool local_only{false};
+};
+
+struct mcp_search_notifications_params {
+    std::string query;
+    std::string app;
+    std::string source;
+    int limit{50};
+};
+
+struct mcp_mark_notifications_read_params {
+    int64_t id{0};
+};
+
+struct mcp_notifications_resp {
+    std::string status{"ok"};
+    bool is_hub{false};
+    std::string client_id;
+    size_t count{0};
+    size_t unread_count{0};
+    std::vector<rouen::helpers::stored_notification> notifications;
 };
 
 struct mcp_focus_card_params {
@@ -4645,6 +4676,151 @@ mcp_host::mcp_host() {
     );
     register_function("system", notify_operator_telegram_def);
     register_function("telegram", notify_operator_telegram_def);
+
+    auto query_notifications_hub_aware = [](const rouen::helpers::notification_query& q, bool local_only) -> std::string {
+        auto& mesh = hosts::rouen_mesh_host::instance();
+        std::string local_cid = mesh.get_config().client_id;
+        bool is_hub = notify_service::is_notification_hub();
+
+        if (!local_only && !is_hub) {
+            if (auto hub = mesh.find_notification_hub(); hub.has_value() && hub->first != local_cid) {
+                const auto& [hub_cid, hub_port] = *hub;
+                uint16_t tunnel_port = 0;
+                for (const auto& r : mesh.get_active_routes()) {
+                    if (r.target_client_id == hub_cid && r.target_port == hub_port) {
+                        tunnel_port = r.local_port;
+                        break;
+                    }
+                }
+                if (tunnel_port == 0) {
+                    std::string err;
+                    mesh.open_virtual_route(hub_cid, hub_port, err, 18082);
+                    for (const auto& r : mesh.get_active_routes()) {
+                        if (r.target_client_id == hub_cid && r.target_port == hub_port) {
+                            tunnel_port = r.local_port;
+                            break;
+                        }
+                    }
+                }
+                if (tunnel_port != 0) {
+                    try {
+                        auto url_encode = [](std::string_view s) {
+                            std::string out;
+                            for (char raw_ch : s) {
+                                auto ch = static_cast<unsigned char>(raw_ch);
+                                if (std::isalnum(ch) || ch == '-' || ch == '_' || ch == '.' || ch == '~') {
+                                    out.push_back(raw_ch);
+                                } else {
+                                    out += std::format("%{:02X}", ch);
+                                }
+                            }
+                            return out;
+                        };
+                        std::string qs = std::format("local_only=1&limit={}", q.limit == 0 ? 50 : q.limit);
+                        if (!q.app.empty()) qs += "&app=" + url_encode(q.app);
+                        if (!q.source.empty()) qs += "&source=" + url_encode(q.source);
+                        if (!q.search.empty()) qs += "&q=" + url_encode(q.search);
+                        if (q.since_ms > 0) qs += std::format("&since_ms={}", q.since_ms);
+                        if (q.unread_only) qs += "&unread_only=1";
+
+                        http::fetch client(3);
+                        std::string res = client(std::format("http://127.0.0.1:{}/api/notifications?{}", tunnel_port, qs));
+                        if (client.last_http_code() == 200 && !res.empty()) {
+                            return res;
+                        }
+                    } catch (...) {}
+                }
+            }
+        }
+
+        auto items = notify_service::query_stored(q);
+        mcp_notifications_resp resp{
+            .status = "ok",
+            .is_hub = is_hub,
+            .client_id = local_cid,
+            .count = items.size(),
+            .unread_count = notify_service::stored_count(true),
+            .notifications = std::move(items)
+        };
+        std::string out;
+        (void)glz::write_json(resp, out);
+        return out.empty() ? R"({"status":"error","message":"Serialization failed"})" : out;
+    };
+
+    function_definition const list_notifications_def(
+        "list_notifications",
+        "Reads persisted notifications (including forwarded iPhone app notifications such as BOG banking alerts) from the always-on notification hub or local SQLite store, with optional filtering by app, source, search text, timestamp, or unread status.",
+        R"mcp({"type":"object","properties":{"app":{"type":"string","description":"Filter by source app name (e.g. 'BOG')"},"source":{"type":"string","description":"Filter by source prefix (e.g. 'iphone', 'iphone:BOG', 'local')"},"search":{"type":"string","description":"Case-insensitive substring search across app, title, subtitle, body, and message"},"since_ms":{"type":"integer","description":"Return notifications with received_at_ms >= since_ms"},"limit":{"type":"integer","description":"Maximum notifications to return (default 50, max 500)","default":50},"unread_only":{"type":"boolean","description":"Only return unread notifications","default":false},"local_only":{"type":"boolean","description":"Query only this node's local SQLite store without proxying to the mesh notification hub","default":false}}})mcp",
+        [query_notifications_hub_aware](const std::string& params) -> std::string {
+            try {
+                mcp_list_notifications_params p{};
+                if (!params.empty()) {
+                    (void)glz::read<glz::opts{.error_on_unknown_keys = false}>(p, params);
+                }
+                rouen::helpers::notification_query q{
+                    .app = p.app,
+                    .source = p.source,
+                    .search = p.search,
+                    .since_ms = p.since_ms,
+                    .limit = p.limit > 0 ? static_cast<std::size_t>(p.limit) : 50,
+                    .unread_only = p.unread_only
+                };
+                return query_notifications_hub_aware(q, p.local_only);
+            } catch (const std::exception& e) {
+                return std::format(R"({{"status":"error","message":"{}"}})", e.what());
+            }
+        },
+        "system"
+    );
+    register_function("system", list_notifications_def);
+    register_function("notifications", list_notifications_def);
+
+    function_definition const search_notifications_def(
+        "search_notifications",
+        "Searches persisted notifications (including forwarded iPhone alerts) by keyword across app, title, subtitle, body, and message.",
+        R"mcp({"type":"object","properties":{"query":{"type":"string","description":"Case-insensitive search text"},"app":{"type":"string","description":"Optional app filter (e.g. 'BOG')"},"source":{"type":"string","description":"Optional source filter (e.g. 'iphone')"},"limit":{"type":"integer","description":"Maximum results (default 50)","default":50}},"required":["query"]})mcp",
+        [query_notifications_hub_aware](const std::string& params) -> std::string {
+            try {
+                mcp_search_notifications_params p{};
+                if (glz::read<glz::opts{.error_on_unknown_keys = false}>(p, params) != glz::error_code::none || p.query.empty()) {
+                    return R"({"status":"error","message":"'query' string is required."})";
+                }
+                rouen::helpers::notification_query q{
+                    .app = p.app,
+                    .source = p.source,
+                    .search = p.query,
+                    .limit = p.limit > 0 ? static_cast<std::size_t>(p.limit) : 50
+                };
+                return query_notifications_hub_aware(q, false);
+            } catch (const std::exception& e) {
+                return std::format(R"({{"status":"error","message":"{}"}})", e.what());
+            }
+        },
+        "system"
+    );
+    register_function("system", search_notifications_def);
+    register_function("notifications", search_notifications_def);
+
+    function_definition const mark_notifications_read_def(
+        "mark_notifications_read",
+        "Marks a specific notification by ID (or all notifications when id is 0/omitted) as read in the local notification store.",
+        R"mcp({"type":"object","properties":{"id":{"type":"integer","description":"Notification row ID to mark read (0 or omitted marks all read)","default":0}}})mcp",
+        [](const std::string& params) -> std::string {
+            try {
+                mcp_mark_notifications_read_params p{};
+                if (!params.empty()) {
+                    (void)glz::read<glz::opts{.error_on_unknown_keys = false}>(p, params);
+                }
+                notify_service::mark_stored_read(p.id);
+                return std::format(R"({{"status":"ok","unread_count":{}}})", notify_service::stored_count(true));
+            } catch (const std::exception& e) {
+                return std::format(R"({{"status":"error","message":"{}"}})", e.what());
+            }
+        },
+        "system"
+    );
+    register_function("system", mark_notifications_read_def);
+    register_function("notifications", mark_notifications_read_def);
 
     function_definition mesh_list_nodes_def(
         "mesh_list_nodes",

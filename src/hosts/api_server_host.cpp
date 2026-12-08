@@ -78,6 +78,7 @@
 #include "card_render_metrics.hpp"
 #include "rouen_mesh_host.hpp"
 #include "../helpers/presence_service.hpp"
+#include "../helpers/notify_service.hpp"
 #include "../helpers/adlib_engine.hpp"
 #include "../hosts/video_feed_host.hpp"
 #include "../cards/interface/card.hpp"
@@ -1008,6 +1009,20 @@ void api_server_host::handle_request(struct mg_connection* c, struct mg_http_mes
     } else if (mg_match(hm->uri, mg_str("/api/notify"), nullptr)) {
         if (mg_strcmp(hm->method, mg_str("POST")) == 0 || mg_strcmp(hm->method, mg_str("GET")) == 0) {
             response = handle_notify(c, hm);
+        } else {
+            status_code = 405;
+            response = R"({"error":"Method not allowed"})";
+        }
+    } else if (mg_match(hm->uri, mg_str("/api/notifications"), nullptr)) {
+        if (mg_strcmp(hm->method, mg_str("GET")) == 0) {
+            response = handle_notifications_get(c, hm);
+        } else {
+            status_code = 405;
+            response = R"({"error":"Method not allowed"})";
+        }
+    } else if (mg_match(hm->uri, mg_str("/api/notifications/read"), nullptr)) {
+        if (mg_strcmp(hm->method, mg_str("POST")) == 0) {
+            response = handle_notifications_read(c, hm);
         } else {
             status_code = 405;
             response = R"({"error":"Method not allowed"})";
@@ -5109,10 +5124,16 @@ std::string api_server_host::handle_openapi_spec(struct mg_connection* /*c*/, st
             "application/json": {
               "schema": {
                 "type": "object",
-                "required": ["message"],
                 "properties": {
                   "message": {"type": "string", "example": "Compilation completed"},
-                  "target": {"type": "string", "example": "rouen-desktop-mac"},
+                  "body": {"type": "string", "example": "Payment of 25.00 GEL"},
+                  "app": {"type": "string", "example": "BOG"},
+                  "title": {"type": "string", "example": "Card Transaction"},
+                  "subtitle": {"type": "string"},
+                  "source": {"type": "string", "example": "iphone:BOG"},
+                  "target": {"type": "string", "example": "rouen-hub-node"},
+                  "channel": {"type": "string", "default": "auto"},
+                  "urgent": {"type": "boolean", "default": false},
                   "speak": {"type": "boolean", "default": true}
                 }
               }
@@ -5122,6 +5143,39 @@ std::string api_server_host::handle_openapi_spec(struct mg_connection* /*c*/, st
         "responses": {
           "200": {
             "description": "Notification routed successfully"
+          }
+        }
+      }
+    },
+    "/api/notifications": {
+      "get": {
+        "tags": ["Presence & Notifications"],
+        "summary": "Query persisted notifications (automatically proxies to mesh notification hub when called on roaming nodes)",
+        "operationId": "listNotifications",
+        "parameters": [
+          {"name": "app", "in": "query", "schema": {"type": "string"}},
+          {"name": "source", "in": "query", "schema": {"type": "string"}},
+          {"name": "q", "in": "query", "schema": {"type": "string"}},
+          {"name": "since_ms", "in": "query", "schema": {"type": "integer"}},
+          {"name": "limit", "in": "query", "schema": {"type": "integer", "default": 50}},
+          {"name": "unread_only", "in": "query", "schema": {"type": "boolean", "default": false}},
+          {"name": "local_only", "in": "query", "schema": {"type": "boolean", "default": false}}
+        ],
+        "responses": {
+          "200": {
+            "description": "List of matching notifications"
+          }
+        }
+      }
+    },
+    "/api/notifications/read": {
+      "post": {
+        "tags": ["Presence & Notifications"],
+        "summary": "Mark one or all persisted notifications as read",
+        "operationId": "markNotificationsRead",
+        "responses": {
+          "200": {
+            "description": "Marked read"
           }
         }
       }
@@ -5783,82 +5837,222 @@ std::string api_server_host::handle_presence_touch(struct mg_connection* /*c*/, 
 
 struct notify_api_request {
     std::string message;
+    std::string body;
+    std::string app;
+    std::string title;
+    std::string subtitle;
+    std::string source;
     std::string target;
     std::string channel{"auto"};
     bool urgent{false};
     bool speak{true};
     int64_t chat_id{0};
+};
 
-    struct glaze {
-        using T = notify_api_request;
-        static constexpr auto value = glz::object(
-            "message", &T::message,
-            "target", &T::target,
-            "channel", &T::channel,
-            "urgent", &T::urgent,
-            "speak", &T::speak,
-            "chat_id", &T::chat_id
-        );
-    };
+struct notify_api_response {
+    bool success{false};
+    std::string target;
+    std::string channel;
+    bool urgent{false};
+    std::string message;
+};
+
+struct notifications_list_api_response {
+    std::string status{"ok"};
+    bool is_hub{false};
+    std::string client_id;
+    size_t count{0};
+    size_t unread_count{0};
+    std::vector<rouen::helpers::stored_notification> notifications;
+};
+
+struct notifications_read_api_request {
+    int64_t id{0};
 };
 
 std::string api_server_host::handle_notify(struct mg_connection* /*c*/, struct mg_http_message* hm) {
-    std::string body(hm->body.buf, hm->body.len);
-    std::string message;
-    std::string target;
-    std::string channel = "auto";
-    bool urgent = false;
-    bool speak = true;
-    int64_t chat_id = 0;
+    std::string raw_body(hm->body.buf, hm->body.len);
+    notify_api_request req{};
 
-    if (!body.empty()) {
-        notify_api_request req{};
-        if (glz::read_json(req, body) == glz::error_code::none) {
-            message = req.message;
-            target = req.target;
-            if (!req.channel.empty()) channel = req.channel;
-            urgent = req.urgent;
-            speak = req.speak;
-            chat_id = req.chat_id;
-        }
+    if (!raw_body.empty()) {
+        (void)glz::read<glz::opts{.error_on_unknown_keys = false}>(req, raw_body);
     }
 
-    if (message.empty()) {
-        char buf[512];
-        if (mg_http_get_var(&hm->query, "message", buf, sizeof(buf)) > 0) {
-            message = buf;
+    auto read_q = [hm](const char* name) -> std::string {
+        char buf[512] = {0};
+        if (mg_http_get_var(&hm->query, name, buf, sizeof(buf)) > 0) {
+            return std::string(buf);
         }
-        if (mg_http_get_var(&hm->query, "target", buf, sizeof(buf)) > 0) {
-            target = buf;
-        }
-        if (mg_http_get_var(&hm->query, "channel", buf, sizeof(buf)) > 0) {
-            channel = buf;
-        }
-        if (mg_http_get_var(&hm->query, "urgent", buf, sizeof(buf)) > 0) {
-            urgent = (strcmp(buf, "true") == 0 || strcmp(buf, "1") == 0);
-        }
+        return {};
+    };
+
+    if (req.message.empty()) req.message = read_q("message");
+    if (req.body.empty()) req.body = read_q("body");
+    if (req.app.empty()) req.app = read_q("app");
+    if (req.title.empty()) req.title = read_q("title");
+    if (req.subtitle.empty()) req.subtitle = read_q("subtitle");
+    if (req.source.empty()) req.source = read_q("source");
+    if (req.target.empty()) req.target = read_q("target");
+    if (auto ch = read_q("channel"); !ch.empty()) req.channel = ch;
+    if (auto urg = read_q("urgent"); !urg.empty()) {
+        req.urgent = (urg == "true" || urg == "1");
+    }
+    if (auto spk = read_q("speak"); !spk.empty()) {
+        req.speak = (spk == "true" || spk == "1");
     }
 
-    if (message.empty()) {
+    notify_service::notification_payload payload{};
+    payload.source = req.source.empty() ? "api" : req.source;
+    payload.app = req.app;
+    payload.title = req.title;
+    payload.subtitle = req.subtitle;
+    payload.body = !req.body.empty() ? req.body : req.message;
+    payload.message = req.message;
+    payload.spoken = req.speak;
+    payload.honor_spoken_flag = true;
+    std::string formatted = notify_service::format_message(payload);
+
+    if (formatted.empty()) {
         return R"({"error":"Message is required"})";
     }
 
-    rouen::services::notification_options opts{
-        .channel = channel,
-        .urgent = urgent,
-        .spoken = speak,
-        .target_chat_id = chat_id
+    auto& ps = rouen::services::presence_service::instance();
+    bool has_structured = !req.app.empty() || !req.title.empty() || !req.subtitle.empty() || !req.source.empty();
+    std::string local_id = ps.get_local_client_id();
+    std::string effective_target = req.target.empty() ? ps.get_recommended_notification_target() : req.target;
+
+    bool success = false;
+    std::string routed_target;
+
+    // If structured notification is targeted locally (desktop only, non-urgent), emit directly to preserve full metadata
+    if (has_structured && !req.urgent && (req.channel == "desktop" || req.channel == "auto") &&
+        (effective_target.empty() || effective_target == local_id)) {
+        payload.message = formatted;
+        notify_service::emit(payload);
+        success = true;
+        routed_target = local_id;
+    } else {
+        rouen::services::notification_options opts{
+            .channel = req.channel.empty() ? "auto" : req.channel,
+            .urgent = req.urgent,
+            .spoken = req.speak,
+            .target_chat_id = req.chat_id
+        };
+        auto [ok, tgt] = ps.route_notification(formatted, req.target, opts);
+        success = ok;
+        routed_target = tgt;
+    }
+
+    notify_api_response resp{
+        .success = success,
+        .target = routed_target,
+        .channel = req.channel.empty() ? "auto" : req.channel,
+        .urgent = req.urgent,
+        .message = formatted
+    };
+    std::string out;
+    if (glz::write_json(resp, out) == glz::error_code::none) {
+        return out;
+    }
+    return R"({"success":false,"error":"Failed to serialize response"})";
+}
+
+std::string api_server_host::handle_notifications_get(struct mg_connection* /*c*/, struct mg_http_message* hm) {
+    auto read_q = [hm](const char* name) -> std::string {
+        char buf[512] = {0};
+        if (mg_http_get_var(&hm->query, name, buf, sizeof(buf)) > 0) {
+            return std::string(buf);
+        }
+        return {};
     };
 
-    auto& ps = rouen::services::presence_service::instance();
-    auto [success, routed_target] = ps.route_notification(message, target, opts);
+    bool local_only = false;
+    if (auto lo = read_q("local_only"); lo == "1" || lo == "true") {
+        local_only = true;
+    }
 
-    return std::format(R"({{"success":{},"target":"{}","channel":"{}","urgent":{},"message":"{}"}})",
-                       success ? "true" : "false",
-                       routed_target,
-                       channel,
-                       urgent ? "true" : "false",
-                       message);
+    auto& mesh = rouen_mesh_host::instance();
+    std::string local_cid = mesh.get_config().client_id;
+    bool is_hub = notify_service::is_notification_hub();
+
+    // If this node is not the notification hub and a remote hub is advertised on the mesh, proxy to it
+    if (!local_only && !is_hub) {
+        if (auto hub = mesh.find_notification_hub(); hub.has_value() && hub->first != local_cid) {
+            const auto& [hub_cid, hub_port] = *hub;
+            uint16_t tunnel_port = 0;
+            for (const auto& r : mesh.get_active_routes()) {
+                if (r.target_client_id == hub_cid && r.target_port == hub_port) {
+                    tunnel_port = r.local_port;
+                    break;
+                }
+            }
+            if (tunnel_port == 0) {
+                std::string err;
+                mesh.open_virtual_route(hub_cid, hub_port, err, 18082);
+                for (const auto& r : mesh.get_active_routes()) {
+                    if (r.target_client_id == hub_cid && r.target_port == hub_port) {
+                        tunnel_port = r.local_port;
+                        break;
+                    }
+                }
+            }
+            if (tunnel_port != 0) {
+                try {
+                    http::fetch client(3);
+                    std::string qstr(hm->query.buf, hm->query.len);
+                    std::string url = std::format("http://127.0.0.1:{}/api/notifications?{}local_only=1",
+                                                  tunnel_port,
+                                                  qstr.empty() ? "" : (qstr + "&"));
+                    std::string res = client(url);
+                    if (client.last_http_code() == 200 && !res.empty()) {
+                        return res;
+                    }
+                } catch (...) {}
+            }
+        }
+    }
+
+    rouen::helpers::notification_query q{};
+    q.app = read_q("app");
+    q.source = read_q("source");
+    q.search = read_q("q");
+    if (q.search.empty()) {
+        q.search = read_q("search");
+    }
+    if (auto since_str = read_q("since_ms"); !since_str.empty()) {
+        try { q.since_ms = std::stoull(since_str); } catch (...) {}
+    }
+    if (auto lim_str = read_q("limit"); !lim_str.empty()) {
+        try { q.limit = static_cast<std::size_t>(std::stoul(lim_str)); } catch (...) {}
+    }
+    if (auto ur = read_q("unread_only"); ur == "1" || ur == "true") {
+        q.unread_only = true;
+    }
+
+    auto items = notify_service::query_stored(q);
+    notifications_list_api_response resp{
+        .status = "ok",
+        .is_hub = is_hub,
+        .client_id = local_cid,
+        .count = items.size(),
+        .unread_count = notify_service::stored_count(true),
+        .notifications = std::move(items)
+    };
+    std::string out;
+    if (glz::write_json(resp, out) == glz::error_code::none) {
+        return out;
+    }
+    return R"({"status":"error","error":"Failed to serialize notifications"})";
+}
+
+std::string api_server_host::handle_notifications_read(struct mg_connection* /*c*/, struct mg_http_message* hm) {
+    std::string raw_body(hm->body.buf, hm->body.len);
+    notifications_read_api_request req{};
+    if (!raw_body.empty()) {
+        (void)glz::read<glz::opts{.error_on_unknown_keys = false}>(req, raw_body);
+    }
+    notify_service::mark_stored_read(req.id);
+    return std::format(R"({{"status":"ok","unread_count":{}}})", notify_service::stored_count(true));
 }
 
 struct system_upgrade_request {

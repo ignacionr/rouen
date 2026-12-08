@@ -801,6 +801,15 @@ add_executable(test_telegram_mesh_notify
 target_link_libraries(test_telegram_mesh_notify PRIVATE rouen_test_modules OpenSSL::Crypto OpenSSL::SSL GTest::gtest GTest::gtest_main)
 add_test(NAME TelegramMeshNotifyTest COMMAND test_telegram_mesh_notify)
 
+add_executable(test_notifications
+    test_notifications.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/hosts/event_bus_host.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/hosts/rouen_mesh_host.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../external/mongoose-7.15/mongoose.c
+)
+target_link_libraries(test_notifications PRIVATE rouen_test_modules OpenSSL::Crypto OpenSSL::SSL GTest::gtest GTest::gtest_main)
+add_test(NAME NotificationsTest COMMAND test_notifications)
+
 add_executable(test_mesh_remote_card
     test_mesh_remote_card.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../src/hosts/rouen_mesh_host.cpp

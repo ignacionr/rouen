@@ -75,6 +75,8 @@ public:
     static std::string handle_presence_get(struct mg_connection* c, struct mg_http_message* hm);
     static std::string handle_presence_touch(struct mg_connection* c, struct mg_http_message* hm);
     static std::string handle_notify(struct mg_connection* c, struct mg_http_message* hm);
+    static std::string handle_notifications_get(struct mg_connection* c, struct mg_http_message* hm);
+    static std::string handle_notifications_read(struct mg_connection* c, struct mg_http_message* hm);
     static std::string handle_rss_diagnostics(struct mg_connection* c, struct mg_http_message* hm);
     static std::string handle_processes_list(struct mg_connection* c, struct mg_http_message* hm);
     static std::string handle_process_definition_save(struct mg_connection* c, struct mg_http_message* hm);

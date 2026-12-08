@@ -65,6 +65,7 @@
 #include "cards/interface/deck.hpp"
 #include "helpers/debug.hpp"
 #include "helpers/notify_service.hpp"
+#include "hosts/event_bus_host.hpp"
 #include "helpers/platform_utils.hpp"
 #include "helpers/presence_service.hpp"
 #include "helpers/config_service_init.hpp" // For configuration service initialization
@@ -448,7 +449,8 @@ int main(int argc, char* argv[]) {
         ensure_windows_console_attached();
         std::cout << "[Rouen Daemon] Starting in headless background mode...\n";
 
-        // Initialize notify service
+        // Initialize notify service & event bus bridge
+        (void)rouen::hosts::event_bus_host::instance();
         notify_service const notify;
 
         // Initialize configuration service & load .env
@@ -584,6 +586,7 @@ int main(int argc, char* argv[]) {
     config_service->load_env_file();
     std::cout << "[DEBUG] Forced reload of .env file completed" << '\n';
 
+    (void)rouen::hosts::event_bus_host::instance();
     notify_service const notify; // Initialize the notify service
     
     // Initialize the presence service and register in service registrar

@@ -1,5 +1,8 @@
 #include "event_bus_host.hpp"
+#include "../registrar.hpp"
 #include <algorithm>
+#include <functional>
+#include <memory>
 
 namespace rouen::hosts {
 
@@ -20,6 +23,22 @@ bool topic_matches(std::string_view pattern, std::string_view topic) {
 
 event_bus_host& event_bus_host::instance() {
     static event_bus_host host;
+    static const bool registered = []() {
+        registrar::add<std::function<void(const std::string&, const std::string&, const glz::json_t&)>>(
+            "event_bus_publish",
+            std::make_shared<std::function<void(const std::string&, const std::string&, const glz::json_t&)>>(
+                [](const std::string& topic, const std::string& source_id, const glz::json_t& payload) {
+                    host.publish(events::rouen_event{
+                        .topic = topic,
+                        .source_id = source_id,
+                        .payload = payload
+                    });
+                }
+            )
+        );
+        return true;
+    }();
+    (void)registered;
     return host;
 }
 

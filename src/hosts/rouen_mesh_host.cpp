@@ -994,7 +994,14 @@ bool rouen_mesh_host::send_mesh_notification(const std::string& target_client_id
 }
 
 void rouen_mesh_host::process_incoming_notifications() {
-    std::vector<std::pair<std::string, mesh::inbox_notification_dto>> pending;
+    struct pending_inbox_item {
+        std::string key;
+        std::string external_id;
+        mesh::inbox_notification_dto notif;
+        std::optional<mesh::recent_notification_dto> recent;
+    };
+
+    std::vector<pending_inbox_item> pending;
     {
         std::lock_guard<std::recursive_mutex> lock(mutex_);
         std::string prefix = std::format("notifications/inbox/{}/", config_.client_id);
@@ -1002,20 +1009,35 @@ void rouen_mesh_host::process_incoming_notifications() {
         for (const auto& [k, entry] : registry_entries_) {
             if (k.starts_with(prefix) && !entry.value.empty()) {
                 mesh::inbox_notification_dto notif{};
-                if (glz::read_json(notif, entry.value) == glz::error_code::none) {
-                    pending.push_back({k, notif});
+                if (glz::read<glz::opts{.error_on_unknown_keys = false}>(notif, entry.value) == glz::error_code::none) {
+                    std::string ext_id = k.substr(prefix.size());
+                    std::optional<mesh::recent_notification_dto> recent_opt;
+                    auto recent_it = registry_entries_.find("notifications/recent/" + ext_id);
+                    if (recent_it != registry_entries_.end() && !recent_it->second.value.empty()) {
+                        mesh::recent_notification_dto rec{};
+                        if (glz::read<glz::opts{.error_on_unknown_keys = false}>(rec, recent_it->second.value) == glz::error_code::none) {
+                            recent_opt = std::move(rec);
+                        }
+                    }
+                    pending.push_back(pending_inbox_item{
+                        .key = k,
+                        .external_id = std::move(ext_id),
+                        .notif = std::move(notif),
+                        .recent = std::move(recent_opt)
+                    });
                 }
             }
         }
 
         // Delete keys immediately so they are not re-processed
-        for (const auto& [key, _] : pending) {
-            delete_registry_value(key);
+        for (const auto& item : pending) {
+            delete_registry_value(item.key);
         }
     }
 
     // Deliver notifications outside of lock
-    for (const auto& [_, notif] : pending) {
+    for (const auto& item : pending) {
+        const auto& notif = item.notif;
         MESH_INFO_FMT("[MeshNotify] Received incoming notification from '{}': {}", notif.from_client, notif.message);
 
         // Check for telegram relay prefix
@@ -1028,13 +1050,128 @@ void rouen_mesh_host::process_incoming_notifications() {
             }
         }
 
-        auto notify_fn = registrar::try_get<std::function<void(std::string const&)>>("notify");
-        if (notify_fn) {
+        auto notify_structured = registrar::try_get<std::function<bool(const notify_service::notification_payload&)>>("notify_structured");
+        if (notify_structured) {
+            notify_service::notification_payload payload{};
+            payload.external_id = item.external_id;
+            payload.source = notif.from_client.empty() ? "mesh" : notif.from_client;
+            payload.message = notif.message;
+            payload.received_at_ms = notif.timestamp_ms;
+            payload.spoken = notif.spoken;
+            payload.honor_spoken_flag = true;
+            payload.quiet_backfill = false;
+            if (item.recent.has_value()) {
+                const auto& rec = *item.recent;
+                if (!rec.source.empty()) payload.source = rec.source;
+                payload.app = rec.app;
+                payload.title = rec.title;
+                payload.subtitle = rec.subtitle;
+                payload.body = rec.body;
+                if (!rec.received_at_iso.empty()) payload.received_at_iso = rec.received_at_iso;
+                if (rec.received_at_ms > 0) payload.received_at_ms = rec.received_at_ms;
+            }
+            (*notify_structured)(payload);
+        } else if (auto notify_fn = registrar::try_get<std::function<void(std::string const&)>>("notify")) {
             (*notify_fn)(notif.message);
         } else if (notif.spoken) {
             notify_service::speak_notification(notif.message);
         }
     }
+}
+
+size_t rouen_mesh_host::reconcile_recent_notifications(bool force) {
+    if (!force && !notify_service::is_notification_hub()) {
+        return 0;
+    }
+
+    std::vector<std::pair<std::string, mesh::recent_notification_dto>> records;
+    {
+        std::lock_guard<std::recursive_mutex> lock(mutex_);
+        constexpr std::string_view kRecentPrefix = "notifications/recent/";
+        for (const auto& [k, entry] : registry_entries_) {
+            if (!k.starts_with(kRecentPrefix) || entry.value.empty()) {
+                continue;
+            }
+            mesh::recent_notification_dto rec{};
+            if (glz::read<glz::opts{.error_on_unknown_keys = false}>(rec, entry.value) == glz::error_code::none) {
+                if (rec.id.empty()) {
+                    rec.id = k.substr(kRecentPrefix.size());
+                }
+                records.push_back({k, std::move(rec)});
+            }
+        }
+    }
+
+    std::sort(records.begin(), records.end(), [](const auto& a, const auto& b) {
+        return a.first < b.first;
+    });
+
+    size_t backfilled = 0;
+    for (const auto& [_, rec] : records) {
+        notify_service::notification_payload payload{
+            .external_id = rec.id,
+            .source = rec.source.empty() ? "mesh" : rec.source,
+            .app = rec.app,
+            .title = rec.title,
+            .subtitle = rec.subtitle,
+            .body = rec.body,
+            .message = rec.formatted_message,
+            .received_at_ms = rec.received_at_ms,
+            .received_at_iso = rec.received_at_iso,
+            .spoken = false,
+            .honor_spoken_flag = true,
+            .quiet_backfill = true
+        };
+        if (notify_service::emit(payload)) {
+            ++backfilled;
+        }
+    }
+
+    if (backfilled > 0) {
+        MESH_INFO_FMT("[MeshNotify] Backfilled {} missed notification(s) from notifications/recent/", backfilled);
+    }
+    return backfilled;
+}
+
+std::optional<std::pair<std::string, uint16_t>> rouen_mesh_host::find_notification_hub() const {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+
+    // 1. Prefer explicit services/{client_id}/notification-hub advertisement
+    constexpr std::string_view kServicesPrefix = "services/";
+    constexpr std::string_view kHubSuffix = "/notification-hub";
+    for (const auto& [k, entry] : registry_entries_) {
+        if (entry.value.empty()) continue;
+        if (k.size() <= kServicesPrefix.size() + kHubSuffix.size()) continue;
+        if (!k.starts_with(kServicesPrefix) || !k.ends_with(kHubSuffix)) continue;
+
+        std::string cid = k.substr(kServicesPrefix.size(), k.size() - kServicesPrefix.size() - kHubSuffix.size());
+        uint16_t port = 8081;
+        mesh::mesh_service_info svc{};
+        if (glz::read<glz::opts{.error_on_unknown_keys = false}>(svc, entry.value) == glz::error_code::none && svc.target_port != 0) {
+            port = svc.target_port;
+        }
+        if (!cid.empty()) {
+            return std::make_pair(cid, port);
+        }
+    }
+
+    // 2. Fallback: active telegram/presence/{client_id} gateway
+    constexpr std::string_view kTgPrefix = "telegram/presence/";
+    for (const auto& [k, entry] : registry_entries_) {
+        if (entry.value.empty() || !k.starts_with(kTgPrefix)) continue;
+        std::string cid = k.substr(kTgPrefix.size());
+        if (!cid.empty()) {
+            return std::make_pair(cid, uint16_t{8081});
+        }
+    }
+
+    // 3. Fallback: remembered last hub client_id
+    auto it = registry_entries_.find("notifications/hub/last_client_id");
+    if (it != registry_entries_.end() && !it->second.value.empty()) {
+        return std::make_pair(it->second.value, uint16_t{8081});
+    }
+
+    return std::nullopt;
 }
 
 void rouen_mesh_host::register_service(const mesh::mesh_service_info& info) {
@@ -1093,6 +1230,22 @@ void rouen_mesh_host::publish_local_services() {
         std::string val_json;
         if (glz::write_json(svc, val_json) == glz::error_code::none) {
             set_registry_value(std::format("services/{}/{}", config_.client_id, svc.service), val_json, true);
+        }
+    }
+
+    if (notify_service::is_notification_hub()) {
+        mesh::mesh_service_info hub_svc{
+            .client_id = config_.client_id,
+            .service = "notification-hub",
+            .protocol = "http",
+            .target_port = 8081,
+            .capabilities = {"notification_hub", "list_notifications", "search_notifications"},
+            .auth_required = false
+        };
+        std::string val_json;
+        if (glz::write_json(hub_svc, val_json) == glz::error_code::none) {
+            set_registry_value(std::format("services/{}/notification-hub", config_.client_id), val_json, true);
+            MESH_INFO_FMT("[MeshNotify] Published notification-hub anchor service for '{}'", config_.client_id);
         }
     }
 }
@@ -1507,6 +1660,7 @@ void rouen_mesh_host::handle_incoming_frame(const mesh::mesh_frame& frame) {
             }
             lock.unlock();
             process_incoming_notifications();
+            reconcile_recent_notifications(false);
             break;
         }
         case mesh::frame_type::ROUTE_DATA: {

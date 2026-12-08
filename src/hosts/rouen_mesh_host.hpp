@@ -207,6 +207,21 @@ struct inbox_notification_dto {
     uint64_t timestamp_ms{0};
 };
 
+// Structured notification record stored by rouen-service under notifications/recent/{id}
+struct recent_notification_dto {
+    std::string id;
+    uint64_t received_at_ms{0};
+    std::string received_at_iso;
+    std::string source;
+    std::string app;
+    std::string title;
+    std::string subtitle;
+    std::string body;
+    std::string formatted_message;
+    std::string target;
+    bool spoken{false};
+};
+
 // Mesh Client Node Discovery DTO
 struct mesh_client_dto {
     std::string client_id;
@@ -365,9 +380,11 @@ public:
     [[nodiscard]] std::optional<std::string> get_registry_value(const std::string& key) const;
     [[nodiscard]] std::unordered_map<std::string, mesh::registry_entry_dto> get_registry_entries(std::string_view prefix = "") const;
 
-    // Notification Routing
+    // Notification Routing & Hub Discovery
     bool send_mesh_notification(const std::string& target_client_id, const std::string& message, bool spoken = true);
     void process_incoming_notifications();
+    size_t reconcile_recent_notifications(bool force = false);
+    [[nodiscard]] std::optional<std::pair<std::string, uint16_t>> find_notification_hub() const;
 
     bool send_pairing_request(const std::string& server_http_base, const std::string& pairing_code, std::string& out_error);
 
