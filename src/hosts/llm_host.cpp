@@ -71,6 +71,10 @@ LLMHost::LLMSettings LLMHost::get_current_config(const std::string& config_name)
         if (settings.base_url.empty()) {
             settings.base_url = get_base_url(settings.provider);
         }
+        if (settings.base_url.find("generativelanguage.googleapis.com") != std::string::npos &&
+            settings.base_url.find("/openai") == std::string::npos) {
+            settings.provider = Provider::GEMINI;
+        }
         if (settings.model_name.empty()) {
             settings.model_name = get_default_model(settings.provider);
         }
@@ -405,7 +409,11 @@ bool LLMConfigManager::ensure_standard_configs() {
             }
         } else if (cfg.name == "Gemini 4 Argon") {
             has_gemini_argon = true;
-            if (cfg.model_name != "gemini-4-argon") {
+            if (cfg.provider != "gemini") {
+                cfg.provider = "gemini";
+                updated = true;
+            }
+            if (cfg.model_name.empty()) {
                 cfg.model_name = "gemini-4-argon";
                 updated = true;
             }
@@ -423,7 +431,11 @@ bool LLMConfigManager::ensure_standard_configs() {
             }
         } else if (cfg.name == "Gemini 3.8 Flash") {
             has_gemini_38_flash = true;
-            if (cfg.model_name != "gemini-3.8-flash") {
+            if (cfg.provider != "gemini") {
+                cfg.provider = "gemini";
+                updated = true;
+            }
+            if (cfg.model_name.empty()) {
                 cfg.model_name = "gemini-3.8-flash";
                 updated = true;
             }
@@ -441,7 +453,11 @@ bool LLMConfigManager::ensure_standard_configs() {
             }
         } else if (cfg.name == "Gemini Pro Custom Tools") {
             has_gemini_pro_tools = true;
-            if (cfg.model_name != "gemini-3.1-pro-preview-customtools") {
+            if (cfg.provider != "gemini") {
+                cfg.provider = "gemini";
+                updated = true;
+            }
+            if (cfg.model_name.empty()) {
                 cfg.model_name = "gemini-3.1-pro-preview-customtools";
                 updated = true;
             }
@@ -459,7 +475,11 @@ bool LLMConfigManager::ensure_standard_configs() {
             }
         } else if (cfg.name == "Gemini Flash Lite") {
             has_gemini_flash_lite = true;
-            if (cfg.model_name != "gemini-3.5-flash-lite") {
+            if (cfg.provider != "gemini") {
+                cfg.provider = "gemini";
+                updated = true;
+            }
+            if (cfg.model_name.empty()) {
                 cfg.model_name = "gemini-3.5-flash-lite";
                 updated = true;
             }
@@ -476,7 +496,11 @@ bool LLMConfigManager::ensure_standard_configs() {
                 updated = true;
             }
         } else if (cfg.name == "Gemini Flash") {
-            if (cfg.model_name != "gemini-3.8-flash") {
+            if (cfg.provider != "gemini") {
+                cfg.provider = "gemini";
+                updated = true;
+            }
+            if (cfg.model_name.empty()) {
                 cfg.model_name = "gemini-3.8-flash";
                 updated = true;
             }

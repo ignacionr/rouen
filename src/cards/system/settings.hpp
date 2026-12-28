@@ -745,10 +745,64 @@ private:
     std::thread test_thread_{};
     std::mutex thread_mutex_{};
 
+public:
+    [[nodiscard]] static std::string normalize_llm_base_url(std::string url) {
+        auto const first = url.find_first_not_of(" \t\r\n");
+        if (first == std::string::npos) {
+            return {};
+        }
+        auto const last = url.find_last_not_of(" \t\r\n");
+        url = url.substr(first, last - first + 1);
+        while (!url.empty() && url.back() == '/') {
+            url.pop_back();
+        }
+        return url;
+    }
+
+    [[nodiscard]] static bool is_native_gemini_endpoint(
+        helpers::LLMConfig::Provider prov,
+        std::string_view base_url) noexcept {
+        if (prov == helpers::LLMConfig::Provider::GEMINI) {
+            return base_url.find("/openai") == std::string_view::npos;
+        }
+        return base_url.find("generativelanguage.googleapis.com") != std::string_view::npos &&
+               base_url.find("/openai") == std::string_view::npos;
+    }
+
+    [[nodiscard]] static std::string build_models_endpoint_url(
+        helpers::LLMConfig::Provider prov,
+        std::string_view raw_base_url,
+        std::string_view api_key) {
+        std::string base = normalize_llm_base_url(std::string(raw_base_url));
+        if (is_native_gemini_endpoint(prov, base)) {
+            if (base.empty()) {
+                base = "https://generativelanguage.googleapis.com";
+            }
+            if (base.ends_with("/v1beta")) {
+                return std::format("{}/models?key={}", base, api_key);
+            }
+            return std::format("{}/v1beta/models?key={}", base, api_key);
+        }
+        if (base.empty()) {
+            base = normalize_llm_base_url(helpers::LLMConfig::get_base_url(prov));
+        }
+        // If user entered a bare origin like "https://api.openai.com" without "/v1", append "/v1/models"
+        auto const scheme_pos = base.find("://");
+        auto const path_slash = (scheme_pos == std::string::npos)
+            ? base.find('/')
+            : base.find('/', scheme_pos + 3);
+        if (path_slash == std::string::npos) {
+            return std::format("{}/v1/models", base);
+        }
+        return std::format("{}/models", base);
+    }
+
+private:
     void populate_llm_config_buffers(const std::string& name) {
         auto& lcm = helpers::LLMConfigManager::instance();
         const auto* entry = lcm.get_config(name);
         if (entry) {
+            current_provider_override_.clear();
             strncpy(llm_name_buf_, entry->name.c_str(), sizeof(llm_name_buf_) - 1);
             llm_name_buf_[sizeof(llm_name_buf_) - 1] = '\0';
             
@@ -836,8 +890,10 @@ private:
                 http::fetch fetcher;
                 std::vector<std::string> models;
 
-                if (prov_enum == helpers::LLMConfig::Provider::GEMINI) {
-                    std::string url = std::format("https://generativelanguage.googleapis.com/v1beta/models?key={}", api_key);
+                const std::string clean_url = normalize_llm_base_url(base_url);
+                const std::string url = build_models_endpoint_url(prov_enum, clean_url, api_key);
+
+                if (is_native_gemini_endpoint(prov_enum, clean_url)) {
                     std::string response_json = fetcher(url);
 
                     GeminiModelsResponse g_response;
@@ -854,10 +910,10 @@ private:
                         models.push_back(m_name);
                     }
                 } else {
-                    std::string url = std::format("{}/models", base_url);
-                    std::vector<std::string> headers = {
-                        "Authorization: Bearer " + api_key
-                    };
+                    std::vector<std::string> headers;
+                    if (!api_key.empty()) {
+                        headers.push_back("Authorization: Bearer " + api_key);
+                    }
                     std::string response_json = fetcher(url, headers);
 
                     OpenAIModelsResponse o_response;
@@ -932,7 +988,8 @@ private:
             try {
                 auto fetcher = std::make_shared<http::fetch>();
                 ignacionr::ChatCompletion response;
-                if (prov_enum == helpers::LLMConfig::Provider::GEMINI) {
+                const std::string clean_url = normalize_llm_base_url(base_url);
+                if (is_native_gemini_endpoint(prov_enum, clean_url)) {
                     helpers::GeminiAdapter adapter(api_key);
                     response = adapter.sendMessage("Say 'hello' in exactly one word.",
                         [fetcher](const std::string& url, const std::string& data, auto header_client) {
@@ -1582,15 +1639,47 @@ private:
                                  *out_text = provs[idx].name;
                                  return true;
                              }, providers, provider_count)) {
-                // Auto-fill defaults if base_url or model_name are empty
+                current_provider_override_.clear();
+                {
+                    std::lock_guard<std::mutex> lock(async_state_->mutex);
+                    async_state_->fetch_status = AsyncState::FetchStatus::IDLE;
+                    async_state_->fetch_result.clear();
+                    async_state_->fetched_models.clear();
+                }
+
+                auto is_builtin_default_url = [&](std::string_view u) {
+                    if (u.empty()) return true;
+                    const std::string norm = normalize_llm_base_url(std::string(u));
+                    for (int i = 0; i < provider_count; ++i) {
+                        auto pe = helpers::LLMConfig::string_to_provider(providers[i].value);
+                        if (norm == normalize_llm_base_url(helpers::LLMConfig::get_base_url(pe))) {
+                            return true;
+                        }
+                    }
+                    return false;
+                };
+                auto is_builtin_default_model = [&](std::string_view m) {
+                    if (m.empty()) return true;
+                    for (int i = 0; i < provider_count; ++i) {
+                        auto pe = helpers::LLMConfig::string_to_provider(providers[i].value);
+                        if (m == helpers::LLMConfig::get_default_model(pe)) {
+                            return true;
+                        }
+                    }
+                    return false;
+                };
+
                 auto prov_enum = helpers::LLMConfig::string_to_provider(providers[selected_prov_idx_].value);
-                std::string default_url = helpers::LLMConfig::get_base_url(prov_enum);
-                std::string default_model = helpers::LLMConfig::get_default_model(prov_enum);
-                
-                strncpy(llm_url_buf_, default_url.c_str(), sizeof(llm_url_buf_) - 1);
-                llm_url_buf_[sizeof(llm_url_buf_) - 1] = '\0';
-                strncpy(llm_model_buf_, default_model.c_str(), sizeof(llm_model_buf_) - 1);
-                llm_model_buf_[sizeof(llm_model_buf_) - 1] = '\0';
+                if (is_builtin_default_url(llm_url_buf_)) {
+                    std::string default_url = helpers::LLMConfig::get_base_url(prov_enum);
+                    strncpy(llm_url_buf_, default_url.c_str(), sizeof(llm_url_buf_) - 1);
+                    llm_url_buf_[sizeof(llm_url_buf_) - 1] = '\0';
+                }
+                if (is_builtin_default_model(llm_model_buf_)) {
+                    std::string default_model = helpers::LLMConfig::get_default_model(prov_enum);
+                    strncpy(llm_model_buf_, default_model.c_str(), sizeof(llm_model_buf_) - 1);
+                    llm_model_buf_[sizeof(llm_model_buf_) - 1] = '\0';
+                }
             }
             
             // API Key field (sensitive)
@@ -1674,12 +1763,18 @@ private:
             if (has_changes) {
                 ImGui::PushStyleColor(ImGuiCol_Button, get_color(2));
                 if (ImGui::Button("Save Changes")) {
-                    helpers::LLMConfigEntry updated;
+                    helpers::LLMConfigEntry updated = *entry;
                     updated.name = llm_name_buf_;
                     updated.provider = providers[selected_prov_idx_].value;
                     updated.api_key = llm_key_buf_;
-                    updated.base_url = llm_url_buf_;
+                    updated.base_url = normalize_llm_base_url(llm_url_buf_);
                     updated.model_name = llm_model_buf_;
+                    if (updated.base_url.find("generativelanguage.googleapis.com") != std::string::npos &&
+                        updated.base_url.find("/openai") == std::string::npos &&
+                        updated.provider == "openai") {
+                        updated.provider = "gemini";
+                        selected_prov_idx_ = 3;
+                    }
                     
                     lcm.update_config(selected_llm_config_name_, updated);
                     selected_llm_config_name_ = updated.name;
@@ -1695,11 +1790,15 @@ private:
             ImGui::SameLine();
             
             if (ImGui::Button("New Configuration")) {
+                const auto* def_entry = lcm.get_config(lcm.get_default_config_name());
                 helpers::LLMConfigEntry new_entry;
                 new_entry.name = std::format("LLM Config {}", configs.size() + 1);
-                new_entry.provider = "openai";
-                new_entry.base_url = "https://api.openai.com/v1";
-                new_entry.model_name = "gpt-4";
+                new_entry.provider = (def_entry && !def_entry->provider.empty()) ? def_entry->provider : "gemini";
+                auto const def_prov = helpers::LLMConfig::string_to_provider(new_entry.provider);
+                new_entry.base_url = (def_entry && !def_entry->base_url.empty())
+                    ? def_entry->base_url
+                    : helpers::LLMConfig::get_base_url(def_prov);
+                new_entry.model_name = "";
                 new_entry.api_key = "";
                 lcm.add_config(new_entry);
                 selected_llm_config_name_ = new_entry.name;

@@ -1508,7 +1508,17 @@ TEST(PersonaMultiModelTest, LLMConfigManagerRegistersAllFourGeminiProfiles) {
     // Backward compatibility for "Gemini Flash"
     const auto* legacy_flash = lcm.get_config("Gemini Flash");
     ASSERT_NE(legacy_flash, nullptr);
-    EXPECT_EQ(legacy_flash->model_name, "gemini-3.8-flash");
+    EXPECT_EQ(legacy_flash->provider, "gemini");
+    EXPECT_FALSE(legacy_flash->model_name.empty());
+
+    // Self-healing when a Gemini profile was accidentally saved with provider="openai"
+    rouen::hosts::LLMConfigEntry corrupted = *flash;
+    corrupted.provider = "openai";
+    lcm.update_config("Gemini 3.8 Flash", corrupted);
+    EXPECT_TRUE(lcm.ensure_standard_configs());
+    const auto* healed = lcm.get_config("Gemini 3.8 Flash");
+    ASSERT_NE(healed, nullptr);
+    EXPECT_EQ(healed->provider, "gemini");
 }
 
 TEST(PersonaMultiModelTest, PersonaSpecializationAndMigrationMatrix) {
@@ -1605,7 +1615,7 @@ TEST(PersonaMultiModelTest, PersonaSpecializationAndMigrationMatrix) {
     EXPECT_EQ(git->max_tool_iterations, 20);
     EXPECT_EQ(git->max_output_tokens, 8192);
 
-    for (const char* leaf_name : {"Archiver of all data", "Directory & Address Book", "Schedule & Timekeeper", "Financial Analyst", "System Health & Metrics", "Mesh Specialist"}) {
+    for (const char* leaf_name : {"Archiver of all data", "Directory & Address Book", "Schedule & Timekeeper", "System Health & Metrics", "Mesh Specialist"}) {
         const auto* leaf = pm.get_persona_by_name(leaf_name);
         ASSERT_NE(leaf, nullptr) << "Missing leaf specialist: " << leaf_name;
         EXPECT_EQ(leaf->llm_config_name, "Gemini Flash Lite") << "For persona: " << leaf_name;
@@ -1613,6 +1623,13 @@ TEST(PersonaMultiModelTest, PersonaSpecializationAndMigrationMatrix) {
         EXPECT_EQ(leaf->max_tool_iterations, 10) << "For persona: " << leaf_name;
         EXPECT_EQ(leaf->max_output_tokens, 8192) << "For persona: " << leaf_name;
     }
+
+    const auto* fa = pm.get_persona_by_name("Financial Analyst");
+    ASSERT_NE(fa, nullptr);
+    EXPECT_EQ(fa->llm_config_name, "Gemini 3.8 Flash");
+    EXPECT_EQ(fa->thinking_level, "high");
+    EXPECT_EQ(fa->max_tool_iterations, 30);
+    EXPECT_EQ(fa->max_output_tokens, 8192);
 
     const auto* msd = pm.get_persona_by_name("Media & Stream Director");
     ASSERT_NE(msd, nullptr);

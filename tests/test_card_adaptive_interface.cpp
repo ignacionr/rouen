@@ -4468,6 +4468,45 @@ TEST(settings_cardAdaptiveTest, MalformedActionHandling) {
     EXPECT_NO_THROW(card.handle_action("{\"verb\":\"settings_query_models\",\"data\":null}"));
 }
 
+TEST(settings_cardAdaptiveTest, FetchModelsEndpointResolutionHandlesMisconfiguredGeminiProvider) {
+    using Provider = rouen::helpers::LLMConfig::Provider;
+    using rouen::cards::settings_card;
+
+    // 1. Provider accidentally set to OpenAI while Base URL is native Google Gemini domain
+    EXPECT_TRUE(settings_card::is_native_gemini_endpoint(
+        Provider::OPENAI, "https://generativelanguage.googleapis.com"));
+    EXPECT_EQ(
+        settings_card::build_models_endpoint_url(
+            Provider::OPENAI, "https://generativelanguage.googleapis.com/", "FAKE_KEY"),
+        "https://generativelanguage.googleapis.com/v1beta/models?key=FAKE_KEY");
+
+    // 2. Google's explicit OpenAI-compatible shim path uses /models with Bearer auth
+    EXPECT_FALSE(settings_card::is_native_gemini_endpoint(
+        Provider::OPENAI, "https://generativelanguage.googleapis.com/v1beta/openai"));
+    EXPECT_EQ(
+        settings_card::build_models_endpoint_url(
+            Provider::OPENAI, "https://generativelanguage.googleapis.com/v1beta/openai/", "FAKE_KEY"),
+        "https://generativelanguage.googleapis.com/v1beta/openai/models");
+
+    // 3. Standard Gemini provider
+    EXPECT_TRUE(settings_card::is_native_gemini_endpoint(
+        Provider::GEMINI, "https://generativelanguage.googleapis.com"));
+    EXPECT_EQ(
+        settings_card::build_models_endpoint_url(
+            Provider::GEMINI, "https://generativelanguage.googleapis.com/v1beta/", "FAKE_KEY"),
+        "https://generativelanguage.googleapis.com/v1beta/models?key=FAKE_KEY");
+
+    // 4. Bare OpenAI origin without /v1 and standard /v1/ with trailing slash
+    EXPECT_EQ(
+        settings_card::build_models_endpoint_url(
+            Provider::OPENAI, "https://api.openai.com", "FAKE_KEY"),
+        "https://api.openai.com/v1/models");
+    EXPECT_EQ(
+        settings_card::build_models_endpoint_url(
+            Provider::OPENAI, "https://api.openai.com/v1/", "FAKE_KEY"),
+        "https://api.openai.com/v1/models");
+}
+
 TEST(solar_systemAdaptiveTest, JsonSerialization) {
     rouen::cards::solar_system card{};
     std::string card_json = card.get_adaptive_card_json();
