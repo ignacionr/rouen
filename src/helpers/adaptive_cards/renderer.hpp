@@ -941,7 +941,9 @@ private:
 
             if (!node.horizontalAlignment.empty() && node.horizontalAlignment != "Left" && node.horizontalAlignment != "left") {
                 const std::string plain_text = strip_markdown(node.text);
-                float text_width = ImGui::CalcTextSize(plain_text.c_str()).x * font_scale;
+                // Note: ImGui::CalcTextSize already reflects the active SetWindowFontScale(font_scale)
+                // and bold font pushed above; multiplying by font_scale again would double-scale and clip right-aligned small text.
+                float text_width = ImGui::CalcTextSize(plain_text.c_str()).x;
                 align_cursor(text_width, node.horizontalAlignment);
             }
 
