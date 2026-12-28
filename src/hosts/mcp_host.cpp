@@ -383,13 +383,15 @@ struct mcp_scroll_deck_params {
 struct mcp_execute_card_action_params {
     int index{-1};
     std::string uri;
-    std::string action;
+    glz::json_t action{};
+    int wait_ms{5000};
     struct glaze {
         using T = mcp_execute_card_action_params;
         static constexpr auto value = glz::object(
             "index", &T::index,
             "uri", &T::uri,
-            "action", &T::action
+            "action", &T::action,
+            "wait_ms", &T::wait_ms
         );
     };
 };
@@ -3661,14 +3663,24 @@ mcp_host::mcp_host() {
     // 5. execute_card_action
     function_definition const execute_card_action_def(
         "execute_card_action",
-        "Dispatch an Adaptive Cards action payload (e.g. Action.Execute or form submission) to an active open card by index or URI.",
-        R"mcp({"type":"object","properties":{"index":{"type":"integer","description":"Target card index"},"uri":{"type":"string","description":"Target card URI"},"action":{"type":"string","description":"JSON action payload string to dispatch"}},"required":["action"]})mcp",
+        "Dispatch an Adaptive Cards action payload (Action.Execute verb+data or Action.Submit data, passed as a JSON string or JSON object) to an active open card by index or URI. For adaptive-process cards, waits up to wait_ms (default 5000) for the updated stdout card and returns the fresh adaptive_card JSON directly.",
+        R"mcp({"type":"object","properties":{"index":{"type":"integer","description":"Target card index (0-based)"},"uri":{"type":"string","description":"Target card URI or prefix (e.g. 'adaptive-process:')"},"action":{"description":"JSON action payload (string or object), e.g. {\"verb\":\"apply_filters\",\"data\":{\"date_preset\":\"90d\"}}"},"wait_ms":{"type":"integer","description":"Max milliseconds to wait for an adaptive-process stdout update (default 5000, 0 for fire-and-forget)"}},"required":["action"]})mcp",
         [](const std::string& params) -> std::string {
             try {
                 mcp_execute_card_action_params req{};
                 if (!params.empty()) {
-                    (void)glz::read_json(req, params);
+                    (void)glz::read<glz::opts{.error_on_unknown_keys = false}>(req, params);
                 }
+                std::string action_payload;
+                if (req.action.holds<std::string>()) {
+                    action_payload = req.action.get<std::string>();
+                } else if (!req.action.is_null()) {
+                    (void)glz::write_json(req.action, action_payload);
+                }
+                if (action_payload.empty()) {
+                    return R"({"status":"error","message":"Missing or empty 'action' payload"})";
+                }
+
                 auto active_cards_func = registrar::get<std::function<std::vector<std::shared_ptr<card>>()>>("get_active_cards");
                 if (!active_cards_func || !*active_cards_func) {
                     return R"({"status":"error","message":"Active cards service not available"})";
@@ -3691,10 +3703,37 @@ mcp_host::mcp_host() {
                 if (!target_card) {
                     return R"({"status":"error","message":"Card not found for action dispatch"})";
                 }
-                target_card->handle_action(req.action);
+
+                auto parse_card_str = [](const std::string& card_json) -> glz::json_t {
+                    if (card_json.empty()) return nullptr;
+                    glz::json_t obj;
+                    if (!glz::read_json(obj, card_json)) return obj;
+                    return card_json;
+                };
+
                 glz::json_t resp_obj;
-                resp_obj["status"] = "success";
-                resp_obj["message"] = "Action payload dispatched successfully";
+                if (auto proc_card = std::dynamic_pointer_cast<cards::adaptive_process_card>(target_card)) {
+                    int const clamped_wait = std::max(0, req.wait_ms);
+                    auto wait_res = proc_card->handle_action_and_wait(
+                        action_payload,
+                        std::chrono::milliseconds(clamped_wait));
+                    if (!wait_res.dispatched && !wait_res.error.empty()) {
+                        resp_obj["status"] = "error";
+                        resp_obj["message"] = wait_res.error;
+                    } else {
+                        resp_obj["status"] = "success";
+                        resp_obj["message"] = wait_res.updated
+                            ? "Action dispatched and updated Adaptive Card received"
+                            : "Action payload dispatched successfully";
+                    }
+                    resp_obj["updated"] = wait_res.updated;
+                    resp_obj["adaptive_card"] = parse_card_str(wait_res.card_json);
+                } else {
+                    target_card->handle_action(action_payload);
+                    resp_obj["status"] = "success";
+                    resp_obj["message"] = "Action payload dispatched successfully";
+                    resp_obj["adaptive_card"] = parse_card_str(target_card->get_adaptive_card_json());
+                }
                 resp_obj["index"] = static_cast<double>(found_index);
                 resp_obj["title"] = target_card->window_title;
                 resp_obj["uri"] = target_card->get_uri();

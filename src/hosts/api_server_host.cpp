@@ -1146,6 +1146,7 @@ struct card_action_request {
     std::string uri{};
     glz::json_t action{};
     std::string action_str{};
+    int wait_ms{0};
 };
 
 std::string api_server_host::handle_card_delete(struct mg_connection* /*c*/, struct mg_http_message* hm) {
@@ -1341,14 +1342,16 @@ std::string api_server_host::handle_cards_action(struct mg_connection* /*c*/, st
         int target_index = -1;
         std::string target_uri;
         std::string action_payload;
+        int wait_ms = 0;
 
         std::string body(hm->body.buf, hm->body.len);
         if (!body.empty()) {
             card_action_request req;
-            auto parse_err = glz::read_json(req, body);
+            auto parse_err = glz::read<glz::opts{.error_on_unknown_keys = false}>(req, body);
             if (!parse_err) {
                 target_index = req.index;
                 target_uri = req.uri;
+                wait_ms = req.wait_ms;
                 if (!req.action_str.empty()) {
                     action_payload = req.action_str;
                 } else if (req.action.holds<std::string>()) {
@@ -1372,6 +1375,12 @@ std::string api_server_host::handle_cards_action(struct mg_connection* /*c*/, st
             }
             if (action_payload.empty()) {
                 action_payload = get_query_param(&hm->query, "action");
+            }
+            if (wait_ms <= 0) {
+                std::string wait_str = get_query_param(&hm->query, "wait_ms");
+                if (!wait_str.empty()) {
+                    try { wait_ms = std::stoi(wait_str); } catch (...) {}
+                }
             }
         }
 
@@ -1408,11 +1417,33 @@ std::string api_server_host::handle_cards_action(struct mg_connection* /*c*/, st
             ~request_op_guard() { rouen::services::auth_service::set_request_operator(std::nullopt); }
         } const op_guard{};
 
-        target_card->handle_action(action_payload);
-
         glz::json_t resp_obj;
-        resp_obj["success"] = true;
-        resp_obj["message"] = "Action payload dispatched successfully";
+        if (wait_ms > 0) {
+            if (auto proc_card = std::dynamic_pointer_cast<cards::adaptive_process_card>(target_card)) {
+                auto wait_res = proc_card->handle_action_and_wait(
+                    action_payload,
+                    std::chrono::milliseconds(wait_ms));
+                resp_obj["success"] = wait_res.dispatched || wait_res.error.empty();
+                resp_obj["updated"] = wait_res.updated;
+                resp_obj["message"] = wait_res.updated
+                    ? "Action dispatched and updated Adaptive Card received"
+                    : (wait_res.error.empty() ? "Action payload dispatched successfully" : wait_res.error);
+                if (!wait_res.card_json.empty()) {
+                    glz::json_t parsed_card;
+                    if (!glz::read_json(parsed_card, wait_res.card_json)) {
+                        resp_obj["adaptive_card"] = std::move(parsed_card);
+                    }
+                }
+            } else {
+                target_card->handle_action(action_payload);
+                resp_obj["success"] = true;
+                resp_obj["message"] = "Action payload dispatched successfully";
+            }
+        } else {
+            target_card->handle_action(action_payload);
+            resp_obj["success"] = true;
+            resp_obj["message"] = "Action payload dispatched successfully";
+        }
         resp_obj["index"] = static_cast<double>(found_index);
         resp_obj["title"] = target_card->window_title;
         resp_obj["uri"] = target_card->get_uri();

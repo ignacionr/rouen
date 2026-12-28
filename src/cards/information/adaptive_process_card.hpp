@@ -2,6 +2,8 @@
 
 // 1. Standard includes in alphabetic order
 #include <chrono>
+#include <condition_variable>
+#include <cstdint>
 #include <deque>
 #include <format>
 #include <memory>
@@ -192,8 +194,61 @@ namespace rouen::cards {
             return !last_valid_card_json_.empty() ? last_valid_card_json_ : pending_card_json_;
         }
 
+        struct action_wait_result {
+            bool dispatched{false};
+            bool updated{false};
+            std::string card_json;
+            std::string error;
+        };
+
         void handle_action(std::string_view action_json) override {
-            post_to_process(std::string(action_json));
+            static_cast<void>(post_to_process(std::string(action_json)));
+        }
+
+        // Dispatches an action line to the child process's stdin and waits up to
+        // `wait_timeout` for the process to emit a new Adaptive Card JSON line on stdout.
+        // Does not touch main-thread ImGui members (`bound_`, `input_state_`), leaving
+        // `has_pending_update_` intact so the live UI window also updates on its next frame.
+        [[nodiscard]] action_wait_result handle_action_and_wait(
+            std::string_view action_json,
+            std::chrono::milliseconds wait_timeout = std::chrono::milliseconds(5000)) {
+            uint64_t prev_seq = 0;
+            {
+                std::lock_guard<std::mutex> const lock(mutex_);
+                prev_seq = stdout_seq_;
+            }
+
+            bool const sent = post_to_process(std::string(action_json));
+            if (!sent) {
+                std::lock_guard<std::mutex> const lock(mutex_);
+                return action_wait_result{
+                    .dispatched = false,
+                    .updated = false,
+                    .card_json = !pending_card_json_.empty() ? pending_card_json_ : last_valid_card_json_,
+                    .error = error_,
+                };
+            }
+
+            bool got_update = false;
+            std::string latest_json;
+            if (wait_timeout.count() > 0) {
+                std::unique_lock<std::mutex> lock(mutex_);
+                (void)stdout_cv_.wait_for(lock, wait_timeout, [this, prev_seq]() {
+                    return stdout_seq_ > prev_seq || exited_;
+                });
+                got_update = (stdout_seq_ > prev_seq);
+                latest_json = !pending_card_json_.empty() ? pending_card_json_ : last_valid_card_json_;
+            } else {
+                std::lock_guard<std::mutex> const lock(mutex_);
+                latest_json = !pending_card_json_.empty() ? pending_card_json_ : last_valid_card_json_;
+            }
+
+            return action_wait_result{
+                .dispatched = true,
+                .updated = got_update,
+                .card_json = std::move(latest_json),
+                .error = {},
+            };
         }
 
     private:
@@ -210,6 +265,7 @@ namespace rouen::cards {
             pending_card_json_.clear();
             last_valid_card_json_.clear();
             has_pending_update_ = false;
+            stdout_seq_ = 0;
             stderr_lines_.clear();
             exited_ = false;
             exit_code_ = 0;
@@ -277,7 +333,7 @@ namespace rouen::cards {
             return search_elements(search_elements, bound_.body);
         }
 
-        void post_to_process(std::string const& payload_json) {
+        bool post_to_process(std::string const& payload_json) {
             glz::json_t parsed_obj{};
             std::string verb;
             std::string operator_reason;
@@ -299,9 +355,9 @@ namespace rouen::cards {
             if (verb == "tick") {
                 if (process_) {
                     std::string const sanitized = services::auth_service::sanitize_and_inject_operator(payload_json);
-                    static_cast<void>(process_->write_line(sanitized));
+                    return process_->write_line(sanitized);
                 }
-                return;
+                return false;
             }
 
             std::string const required_role = find_required_role_for_verb(verb);
@@ -323,7 +379,7 @@ namespace rouen::cards {
                     payload_json,
                     operator_reason,
                     "DENIED_UNAUTHENTICATED");
-                return;
+                return false;
             }
 
             if (!required_role.empty() && op.has_value() && !op->has_role(required_role)) {
@@ -338,7 +394,7 @@ namespace rouen::cards {
                     payload_json,
                     operator_reason,
                     "DENIED_INSUFFICIENT_ROLE");
-                return;
+                return false;
             }
 
             error_.clear();
@@ -353,15 +409,20 @@ namespace rouen::cards {
                 "EXECUTED");
 
             if (process_) {
-                static_cast<void>(process_->write_line(sanitized));
+                return process_->write_line(sanitized);
             }
+            return false;
         }
 
         // Called from piped_process's background reader thread.
         void on_stdout_line(std::string const& line) {
-            std::lock_guard<std::mutex> const lock(mutex_);
-            pending_card_json_ = line;
-            has_pending_update_ = true;
+            {
+                std::lock_guard<std::mutex> const lock(mutex_);
+                pending_card_json_ = line;
+                has_pending_update_ = true;
+                ++stdout_seq_;
+            }
+            stdout_cv_.notify_all();
         }
 
         // Called from piped_process's background reader thread.
@@ -375,9 +436,12 @@ namespace rouen::cards {
 
         // Called from piped_process's background wait thread.
         void on_process_exit(int code) {
-            std::lock_guard<std::mutex> const lock(mutex_);
-            exited_ = true;
-            exit_code_ = code;
+            {
+                std::lock_guard<std::mutex> const lock(mutex_);
+                exited_ = true;
+                exit_code_ = code;
+            }
+            stdout_cv_.notify_all();
         }
 
 
@@ -445,9 +509,11 @@ namespace rouen::cards {
         std::unique_ptr<helpers::piped_process> process_;
 
         mutable std::mutex mutex_;
+        std::condition_variable stdout_cv_;
         std::string pending_card_json_;
         std::string last_valid_card_json_;
         bool has_pending_update_{false};
+        uint64_t stdout_seq_{0};
         std::deque<std::string> stderr_lines_;
         bool exited_{false};
         int exit_code_{0};

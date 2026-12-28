@@ -633,3 +633,36 @@ TEST(AdaptiveProcessCard, StoreAndForwardTelemetrySpoolRingBufferAndBackfillMerg
     (void)repo.delete_series("pad14.well3h.oil_bopd");
     spool.clear_all();
 }
+
+TEST(AdaptiveProcessCard, HandleActionAndWaitBlocksForDelayedStdoutWithoutClearingPendingUIUpdate) {
+    std::string const cmd =
+        "python3 -c \"\n"
+        "import json, sys, time\n"
+        "print(json.dumps({'type':'AdaptiveCard','version':'1.5','body':[{'type':'TextBlock','text':'Page 1'}]}), flush=True)\n"
+        "line = sys.stdin.readline()\n"
+        "msg = json.loads(line.strip())\n"
+        "time.sleep(0.22)\n"
+        "verb = msg.get('verb', 'unknown')\n"
+        "print(json.dumps({'type':'AdaptiveCard','version':'1.5','body':[{'type':'TextBlock','text':f'Page 2 ({verb})'}]}), flush=True)\n"
+        "\"";
+
+    rouen::cards::adaptive_process_card card{cmd};
+    std::string initial = card.get_adaptive_card_json();
+    ASSERT_FALSE(initial.empty());
+    ASSERT_FALSE(card.bound_document().body.empty());
+    EXPECT_EQ(card.bound_document().body[0].text, "Page 1");
+
+    auto res = card.handle_action_and_wait(
+        R"({"verb":"next_page","data":{}})",
+        std::chrono::milliseconds(3000));
+
+    EXPECT_TRUE(res.dispatched);
+    EXPECT_TRUE(res.updated);
+    EXPECT_NE(res.card_json.find("Page 2 (next_page)"), std::string::npos);
+
+    // Main-thread UI update must still be pending so ImGui render() picks it up cleanly
+    EXPECT_TRUE(card.has_pending_update());
+    card.apply_pending_update();
+    ASSERT_FALSE(card.bound_document().body.empty());
+    EXPECT_EQ(card.bound_document().body[0].text, "Page 2 (next_page)");
+}
